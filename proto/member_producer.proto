@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package member;
+
+option go_package = "dift_user_insentive/user-member-service/proto/pb/member";
+
+message MemberRankChanged {
+
+  string user_id = 1;
+
+  string old_rank = 2;
+
+  string new_rank = 3;
+
+  int64 total_point = 4;
+}

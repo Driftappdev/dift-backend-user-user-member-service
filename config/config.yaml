@@ -1,0 +1,17 @@
+app:
+  name: "user-member-service"
+
+http:
+  port: ":8080"
+
+database:
+  dsn: "postgres://postgres:postgres@localhost:5432/member?sslmode=disable"
+  max_open_conns: 20
+  max_idle_conns: 10
+  conn_max_lifetime: 5m
+
+nats:
+  url: "nats://localhost:4222"
+  stream: "USER_EVENTS"
+  reward_subject: "reward.point.earned"
+  member_subject: "member.rank.changed"

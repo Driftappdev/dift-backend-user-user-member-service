@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package member;
+
+option go_package = "proto/pb/member";
+
+message Member {
+  string user_id = 1;
+  string rank = 2;
+  int64 total_point = 3;
+  int64 lifetime_point = 4;
+}

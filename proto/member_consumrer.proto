@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package member;
+
+option go_package = "dift_user_insentive/user-member-service/proto/pb/member";
+
+message RewardPointEarned {
+
+  string user_id = 1;
+
+  int64 point = 2;
+
+  int64 total_point = 3;
+}
