@@ -1,0 +1,34 @@
+version: "3.9"
+
+services:
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: member
+      POSTGRES_PASSWORD: member
+      POSTGRES_DB: memberdb
+    ports:
+      - "5433:5432"
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v23.2.12
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp 1
+      - --memory 512M
+      - --reserve-memory 0M
+      - --node-id 0
+      - --check=false
+    ports:
+      - "9092:9092"
+
+  member-service:
+    build: .
+    depends_on:
+      - postgres
+      - redpanda
+    ports:
+      - "8080:8080"

@@ -1,0 +1,1661 @@
+﻿===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\cmd\main.go =====
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"dift_user_insentive/user-member-service/config"
+
+	// adapters
+	DLQ "dift_user_insentive/user-member-service/internal/adapter/DLQ"
+	httpadapter "dift_user_insentive/user-member-service/internal/adapter/http"
+	memberproducer "dift_user_insentive/user-member-service/internal/adapter/member_event"
+	repositoryadapter "dift_user_insentive/user-member-service/internal/adapter/repository"
+	rewardconsumer "dift_user_insentive/user-member-service/internal/adapter/reward_event"
+
+	// infrastructure
+	httpinfra "dift_user_insentive/user-member-service/internal/integration/http"
+	natsinfra "dift_user_insentive/user-member-service/internal/integration/nats"
+	dbinfra "dift_user_insentive/user-member-service/internal/integration/postgres"
+
+	// usecase
+	"dift_user_insentive/user-member-service/internal/service"
+
+	"github.com/nats-io/nats.go"
+)
+
+func main() {
+
+	//------------------------------------------------
+	// Root Context
+	//------------------------------------------------
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	//------------------------------------------------
+	// Load Config
+	//------------------------------------------------
+
+	cfg := config.LoadConfig()
+
+	log.Println("[BOOT] user-member-service starting")
+
+	//------------------------------------------------
+	// Database Infrastructure
+	//------------------------------------------------
+
+	db, err := dbinfra.New(dbinfra.Config{
+		DSN:             cfg.Database.DSN,
+		MaxOpenConns:    cfg.Database.MaxOpenConns,
+		MaxIdleConns:    cfg.Database.MaxIdleConns,
+		ConnMaxLifetime: cfg.Database.ConnMaxLifetime,
+	})
+
+	if err != nil {
+		log.Fatal("[DB] connection error:", err)
+	}
+
+	defer dbinfra.Close(db)
+
+	log.Println("[DB] connected")
+
+	//------------------------------------------------
+	// Repository Adapter
+	//------------------------------------------------
+
+	memberRepository := repositoryadapter.NewPostgresRepository(db)
+
+	log.Println("[REPOSITORY] postgres member repository ready")
+
+	//------------------------------------------------
+	// NATS Infrastructure
+	//------------------------------------------------
+
+	natsClient, err := natsinfra.NewClient(cfg.NATS.URL)
+
+	if err != nil {
+		log.Fatal("[NATS] connection error:", err)
+	}
+
+	defer natsClient.Close()
+
+	js := natsClient.Js
+
+	log.Println("[NATS] connected")
+
+	//------------------------------------------------
+	// Ensure NATS Stream
+	//------------------------------------------------
+
+	err = natsinfra.EnsureStream(
+		js,
+		cfg.NATS.Stream,
+		[]string{
+			cfg.NATS.RewardSubject,
+			cfg.NATS.MemberSubject,
+			cfg.NATS.RewardSubject + ".dlq", // à¹€à¸žà¸´à¹ˆà¸¡ DLQ subject
+		},
+	)
+
+	if err != nil {
+		log.Fatal("[NATS] ensure stream error:", err)
+	}
+
+	log.Println("[NATS] stream ready")
+
+	//------------------------------------------------
+	// DLQ Producer
+	//------------------------------------------------
+
+	dlqProducer := DLQ.NewDLQProducer(js)
+
+	log.Println("[DLQ] producer ready")
+
+	//------------------------------------------------
+	// Producer Adapter
+	//------------------------------------------------
+
+	memberProducer := memberproducer.NewMemberProducer(js)
+
+	log.Println("[PRODUCER] member producer ready")
+
+	//------------------------------------------------
+	// Service / Usecase
+	//------------------------------------------------
+
+	memberService := service.New(
+		memberRepository,
+		memberProducer,
+	)
+
+	log.Println("[SERVICE] member service ready")
+
+	//------------------------------------------------
+	// Consumer Adapter
+	//------------------------------------------------
+
+	rewardConsumer := rewardconsumer.NewRewardConsumer(
+		memberService,
+	)
+
+	log.Println("[CONSUMER] reward consumer ready")
+
+	//------------------------------------------------
+	// Subscribe Reward Event
+	//------------------------------------------------
+
+	_, err = js.Subscribe(
+		cfg.NATS.RewardSubject,
+		func(msg *nats.Msg) {
+
+			err := rewardConsumer.Handle(
+				ctx,
+				msg.Data,
+			)
+
+			if err != nil {
+
+				log.Println("[NATS] reward handler error:", err)
+
+				// à¸ªà¹ˆà¸‡ message à¹„à¸› DLQ
+				dlqErr := dlqProducer.Publish(
+					msg.Subject,
+					msg.Data,
+				)
+
+				if dlqErr != nil {
+					log.Println("[DLQ] publish error:", dlqErr)
+				}
+
+				// ack à¹€à¸žà¸·à¹ˆà¸­à¹„à¸¡à¹ˆ retry loop
+				msg.Ack()
+
+				return
+			}
+
+			msg.Ack()
+		},
+		nats.Durable("member-reward-consumer"),
+		nats.ManualAck(),
+	)
+
+	if err != nil {
+		log.Fatal("[NATS] subscribe error:", err)
+	}
+
+	log.Println("[NATS] reward consumer started")
+
+	//------------------------------------------------
+	// HTTP Adapter
+	//------------------------------------------------
+
+	memberHandler := httpadapter.NewMemberHandler(
+		memberService,
+	)
+
+	router := httpadapter.NewRouter(
+		memberHandler,
+	)
+
+	log.Println("[HTTP] router ready")
+
+	//------------------------------------------------
+	// HTTP Infrastructure
+	//------------------------------------------------
+
+	httpServer := httpinfra.NewServer(httpinfra.Config{
+		Address: cfg.HTTP.Port,
+		Handler: router,
+	})
+
+	go func() {
+
+		log.Println("[HTTP] server starting")
+
+		err := httpServer.Start()
+
+		if err != nil {
+			log.Fatal("[HTTP] server error:", err)
+		}
+
+	}()
+
+	//------------------------------------------------
+	// Graceful Shutdown
+	//------------------------------------------------
+
+	stop := make(chan os.Signal, 1)
+
+	signal.Notify(
+		stop,
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+
+	<-stop
+
+	log.Println("[SHUTDOWN] service stopping")
+
+	cancel()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+
+	defer shutdownCancel()
+
+	err = httpServer.Shutdown(shutdownCtx)
+
+	if err != nil {
+		log.Println("[HTTP] shutdown error:", err)
+	}
+
+	log.Println("[SHUTDOWN] completed")
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\config\config.go =====
+package config
+
+import (
+	"log"
+	"os"
+	"strconv"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Config struct {
+	App      AppConfig      `yaml:"app"`
+	HTTP     HTTPConfig     `yaml:"http"`
+	Database DatabaseConfig `yaml:"database"`
+	NATS     NATSConfig     `yaml:"nats"`
+}
+
+type AppConfig struct {
+	Name string `yaml:"name"`
+}
+
+type HTTPConfig struct {
+	Port string `yaml:"port"`
+}
+
+type DatabaseConfig struct {
+	DSN             string        `yaml:"dsn"`
+	MaxOpenConns    int           `yaml:"max_open_conns"`
+	MaxIdleConns    int           `yaml:"max_idle_conns"`
+	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime"`
+}
+
+type NATSConfig struct {
+	URL           string `yaml:"url"`
+	Stream        string `yaml:"stream"`
+	RewardSubject string `yaml:"reward_subject"`
+	MemberSubject string `yaml:"member_subject"`
+}
+
+func LoadConfig() *Config {
+
+	cfg := &Config{}
+
+	file, err := os.ReadFile("config/config.yaml")
+
+	if err == nil {
+
+		err = yaml.Unmarshal(file, cfg)
+
+		if err != nil {
+			log.Fatal("[CONFIG] yaml parse error:", err)
+		}
+
+	}
+
+	// override à¸”à¹‰à¸§à¸¢ ENV à¸–à¹‰à¸²à¸¡à¸µ
+
+	cfg.HTTP.Port = getEnv("HTTP_PORT", cfg.HTTP.Port)
+
+	cfg.Database.DSN = getEnv("DATABASE_URL", cfg.Database.DSN)
+	cfg.Database.MaxOpenConns = getEnvInt("DB_MAX_OPEN", cfg.Database.MaxOpenConns)
+	cfg.Database.MaxIdleConns = getEnvInt("DB_MAX_IDLE", cfg.Database.MaxIdleConns)
+
+	cfg.NATS.URL = getEnv("NATS_URL", cfg.NATS.URL)
+
+	return cfg
+}
+
+func getEnv(key string, def string) string {
+
+	val := os.Getenv(key)
+
+	if val == "" {
+		return def
+	}
+
+	return val
+}
+
+func getEnvInt(key string, def int) int {
+
+	val := os.Getenv(key)
+
+	if val == "" {
+		return def
+	}
+
+	i, err := strconv.Atoi(val)
+
+	if err != nil {
+		return def
+	}
+
+	return i
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\DLQ\dlq_producer.go =====
+package DLQ
+
+import (
+	"github.com/nats-io/nats.go"
+)
+
+type DLQProducer struct {
+	js nats.JetStreamContext
+}
+
+func NewDLQProducer(
+	js nats.JetStreamContext,
+) *DLQProducer {
+
+	return &DLQProducer{
+		js: js,
+	}
+}
+
+func (p *DLQProducer) Publish(
+	subject string,
+	data []byte,
+) error {
+
+	dlqSubject := subject + ".dlq"
+
+	_, err := p.js.Publish(
+		dlqSubject,
+		data,
+	)
+
+	return err
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\http\member_handler.go =====
+package http
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
+	memberdto "dift_user_insentive/user-member-service/internal/dto/member"
+	port "dift_user_insentive/user-member-service/internal/interface"
+)
+
+type MemberHandler struct {
+	svc port.MemberService
+}
+
+func NewMemberHandler(
+	s port.MemberService,
+) *MemberHandler {
+	return &MemberHandler{svc: s}
+}
+
+func (h *MemberHandler) GetMember(
+	c *gin.Context,
+) {
+
+	userID := c.Param("user_id")
+
+	member, err := h.svc.GetMember(
+		c.Request.Context(),
+		userID,
+	)
+
+	if err != nil {
+
+		c.JSON(
+			http.StatusNotFound,
+			gin.H{"error": err.Error()},
+		)
+
+		return
+	}
+
+	resp := memberdto.ToProto(member)
+
+	c.ProtoBuf(
+		http.StatusOK,
+		resp,
+	)
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\http\router.go =====
+package http
+
+import "github.com/gin-gonic/gin"
+
+func NewRouter(
+	h *MemberHandler,
+) *gin.Engine {
+
+	r := gin.New()
+
+	r.Use(gin.Logger())
+	r.Use(gin.Recovery())
+
+	api := r.Group("/api")
+
+	{
+		api.GET("/members/:user_id", h.GetMember)
+	}
+
+	r.GET("/health", func(c *gin.Context) {
+
+		c.JSON(200, gin.H{
+			"status": "ok",
+		})
+
+	})
+
+	return r
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\member_event\member_producer.go =====
+package nats
+
+import (
+	"context"
+
+	"github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/proto"
+
+	"dift_user_insentive/user-member-service/internal/dto/event"
+	"dift_user_insentive/user-member-service/internal/model"
+
+	producer "dift_user_insentive/user-member-service/internal/interface"
+)
+
+type MemberProducer struct {
+	js nats.JetStreamContext
+}
+
+func NewMemberProducer(
+	js nats.JetStreamContext,
+) producer.MemberProducer {
+
+	return &MemberProducer{
+		js: js,
+	}
+}
+
+func (p *MemberProducer) PublishRankChanged(
+	ctx context.Context,
+	member *model.Member,
+	oldRank string,
+) error {
+
+	evt := event.RankChangedToProto(
+		member,
+		oldRank,
+	)
+
+	data, err := proto.Marshal(evt)
+	if err != nil {
+		return err
+	}
+
+	_, err = p.js.Publish(
+		"member.rank.changed",
+		data,
+	)
+
+	return err
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\repository\event_repository.go =====
+package repository
+
+import (
+	"context"
+)
+
+func (r *PostgresRepository) IsEventProcessed(
+	ctx context.Context,
+	eventID string,
+) (bool, error) {
+
+	var exists bool
+
+	err := r.db.QueryRowContext(
+		ctx,
+		`
+		SELECT EXISTS(
+			SELECT 1
+			FROM processed_events
+			WHERE event_id = $1
+		)
+		`,
+		eventID,
+	).Scan(&exists)
+
+	if err != nil {
+		return false, err
+	}
+
+	return exists, nil
+}
+
+func (r *PostgresRepository) MarkEventProcessed(
+	ctx context.Context,
+	eventID string,
+) error {
+
+	_, err := r.db.ExecContext(
+		ctx,
+		`
+		INSERT INTO processed_events(event_id)
+		VALUES($1)
+		`,
+		eventID,
+	)
+
+	return err
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\repository\leaderboard_repository.go =====
+package repository
+
+import (
+	"context"
+	"time"
+
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+const leaderboardQuery = `
+SELECT
+	user_id,
+	rank,
+	total_point
+FROM members
+ORDER BY total_point DESC
+LIMIT $1
+`
+
+func (r *PostgresRepository) GetLeaderboard(
+	ctx context.Context,
+	limit int,
+) ([]*model.Member, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	rows, err := r.db.QueryContext(
+		ctx,
+		leaderboardQuery,
+		limit,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	defer rows.Close()
+
+	var members []*model.Member
+
+	for rows.Next() {
+
+		m := &model.Member{}
+
+		err := rows.Scan(
+			&m.UserID,
+			&m.Rank,
+			&m.TotalPoint,
+		)
+
+		if err != nil {
+			return nil, err
+		}
+
+		members = append(members, m)
+	}
+
+	return members, nil
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\repository\repository.go =====
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	repo "dift_user_insentive/user-member-service/internal/interface"
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+const (
+	queryGetByUserID = `
+SELECT
+	user_id,
+	rank,
+	total_point,
+	lifetime_point,
+	tier_updated_at,
+	created_at,
+	updated_at
+FROM members
+WHERE user_id = $1
+`
+
+	queryInsert = `
+INSERT INTO members
+(
+	user_id,
+	rank,
+	total_point,
+	lifetime_point,
+	tier_updated_at,
+	created_at,
+	updated_at
+)
+VALUES ($1,$2,$3,$4,$5,$6,$7)
+`
+
+	queryUpdate = `
+UPDATE members
+SET
+	rank=$1,
+	total_point=$2,
+	lifetime_point=$3,
+	tier_updated_at=$4,
+	updated_at=$5
+WHERE user_id=$6
+`
+)
+
+type PostgresRepository struct {
+	db *sql.DB
+}
+
+func NewPostgresRepository(
+	db *sql.DB,
+) repo.MemberRepository {
+
+	return &PostgresRepository{
+		db: db,
+	}
+}
+
+func (r *PostgresRepository) GetByUserID(
+	ctx context.Context,
+	userID string,
+) (*model.Member, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	m := &model.Member{}
+
+	err := r.db.QueryRowContext(
+		ctx,
+		queryGetByUserID,
+		userID,
+	).Scan(
+		&m.UserID,
+		&m.Rank,
+		&m.TotalPoint,
+		&m.LifetimePoint,
+		&m.TierUpdatedAt,
+		&m.CreatedAt,
+		&m.UpdatedAt,
+	)
+
+	if err != nil {
+
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, model.ErrMemberNotFound
+		}
+
+		return nil, fmt.Errorf("get member failed: %w", err)
+	}
+
+	return m, nil
+}
+
+func (r *PostgresRepository) Create(
+	ctx context.Context,
+	m *model.Member,
+) error {
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	_, err := r.db.ExecContext(
+		ctx,
+		queryInsert,
+		m.UserID,
+		m.Rank,
+		m.TotalPoint,
+		m.LifetimePoint,
+		m.TierUpdatedAt,
+		m.CreatedAt,
+		m.UpdatedAt,
+	)
+
+	if err != nil {
+		return fmt.Errorf("create member failed: %w", err)
+	}
+
+	return nil
+}
+
+func (r *PostgresRepository) Update(
+	ctx context.Context,
+	m *model.Member,
+) error {
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	_, err := r.db.ExecContext(
+		ctx,
+		queryUpdate,
+		m.Rank,
+		m.TotalPoint,
+		m.LifetimePoint,
+		m.TierUpdatedAt,
+		m.UpdatedAt,
+		m.UserID,
+	)
+
+	if err != nil {
+		return fmt.Errorf("update member failed: %w", err)
+	}
+
+	return nil
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\repository\update_point_tx.go =====
+package repository
+
+import (
+	"context"
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+func (r *PostgresRepository) UpdatePointTx(
+	ctx context.Context,
+	userID string,
+	point int64,
+) (*model.Member, error) {
+
+	tx, err := r.db.BeginTx(ctx, nil)
+
+	if err != nil {
+		return nil, err
+	}
+
+	defer tx.Rollback()
+
+	var m model.Member
+
+	err = tx.QueryRowContext(
+		ctx,
+		`
+		SELECT
+			user_id,
+			rank,
+			total_point,
+			lifetime_point,
+			tier_updated_at,
+			created_at,
+			updated_at
+		FROM members
+		WHERE user_id = $1
+		FOR UPDATE
+		`,
+		userID,
+	).Scan(
+		&m.UserID,
+		&m.Rank,
+		&m.TotalPoint,
+		&m.LifetimePoint,
+		&m.TierUpdatedAt,
+		&m.CreatedAt,
+		&m.UpdatedAt,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	m.TotalPoint += point
+	m.LifetimePoint += point
+
+	_, err = tx.ExecContext(
+		ctx,
+		`
+		UPDATE members
+		SET
+			total_point = $1,
+			lifetime_point = $2,
+			updated_at = NOW()
+		WHERE user_id = $3
+		`,
+		m.TotalPoint,
+		m.LifetimePoint,
+		userID,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	err = tx.Commit()
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &m, nil
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\adapter\reward_event\reward_consumer.go =====
+package nats
+
+import (
+	"context"
+
+	"google.golang.org/protobuf/proto"
+
+	rewardpb "dift_user_insentive/user-member-service/proto/pb"
+
+	port "dift_user_insentive/user-member-service/internal/interface"
+)
+
+type RewardConsumer struct {
+	memberService port.MemberService
+	repo          port.MemberRepository
+}
+
+func NewRewardConsumer(
+	s port.MemberService,
+	r port.MemberRepository,
+) *RewardConsumer {
+
+	return &RewardConsumer{
+		memberService: s,
+		repo:          r,
+	}
+}
+
+func (c *RewardConsumer) Handle(
+	ctx context.Context,
+	data []byte,
+) error {
+
+	var evt rewardpb.RewardPointEarned
+
+	err := proto.Unmarshal(data, &evt)
+	if err != nil {
+		return err
+	}
+
+	eventID := evt.EventId
+
+	processed, err := c.repo.IsEventProcessed(ctx, eventID)
+
+	if err != nil {
+		return err
+	}
+
+	if processed {
+		return nil
+	}
+
+	err = c.memberService.HandleRewardPoint(
+		ctx,
+		evt.UserId,
+		evt.Point,
+	)
+
+	if err != nil {
+		return err
+	}
+
+	return c.repo.MarkEventProcessed(
+		ctx,
+		eventID,
+	)
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\domain\member_rank_engine.go =====
+package rank
+
+type Tier struct {
+	Name     string
+	MinPoint int64
+}
+
+type RankEngine struct {
+	tiers []Tier
+}
+
+func NewRankEngine() *RankEngine {
+
+	return &RankEngine{
+		tiers: []Tier{
+			{"bronze", 0},
+			{"silver", 500},
+			{"gold", 2000},
+			{"platinum", 5000},
+			{"diamond", 10000},
+		},
+	}
+}
+
+func (r *RankEngine) CalculateRank(
+	point int64,
+) string {
+
+	current := "bronze"
+
+	for _, tier := range r.tiers {
+
+		if point >= tier.MinPoint {
+			current = tier.Name
+		}
+
+	}
+
+	return current
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\dto\event\rank_changed_mapper.go =====
+package event
+
+import (
+	"dift_user_insentive/user-member-service/internal/model"
+
+	producerpb "dift_user_insentive/user-member-service/proto/pb/memberproducer"
+)
+
+func RankChangedToProto(
+	member *model.Member,
+	oldRank string,
+) *producerpb.MemberRankChanged {
+
+	return &producerpb.MemberRankChanged{
+		UserId:     member.UserID,
+		OldRank:    oldRank,
+		NewRank:    member.Rank,
+		TotalPoint: member.TotalPoint,
+	}
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\dto\event\reward_mapper.go =====
+package event
+
+import (
+	"dift_user_insentive/user-member-service/internal/model"
+
+	consumerpb "dift_user_insentive/user-member-service/proto/pb/memberconsumer"
+)
+
+func RewardEarnedToModel(
+	evt *consumerpb.RewardPointEarned,
+) *model.Member {
+
+	return &model.Member{
+		UserID:     evt.UserId,
+		TotalPoint: evt.Point,
+	}
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\dto\member\member_mapper.go =====
+package member
+
+import (
+	"dift_user_insentive/user-member-service/internal/model"
+
+	memberpb "dift_user_insentive/user-member-service/proto/pb/member"
+)
+
+func ToProto(
+	m *model.Member,
+) *memberpb.Member {
+
+	return &memberpb.Member{
+		UserId:        m.UserID,
+		Rank:          m.Rank,
+		TotalPoint:    m.TotalPoint,
+		LifetimePoint: m.LifetimePoint,
+	}
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\integration\http\http.go =====
+package http
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"time"
+)
+
+type Server struct {
+	server *http.Server
+}
+
+type Config struct {
+	Address string
+	Handler http.Handler
+}
+
+func NewServer(cfg Config) *Server {
+
+	srv := &http.Server{
+		Addr:         cfg.Address,
+		Handler:      cfg.Handler,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	return &Server{
+		server: srv,
+	}
+}
+
+func (s *Server) Start() error {
+
+	log.Println("[HTTP] server starting at", s.server.Addr)
+
+	return s.server.ListenAndServe()
+}
+
+func (s *Server) Shutdown(ctx context.Context) error {
+
+	log.Println("[HTTP] server shutting down")
+
+	return s.server.Shutdown(ctx)
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\integration\nats\client.go =====
+package nats
+
+import (
+	"time"
+
+	"github.com/nats-io/nats.go"
+)
+
+type Client struct {
+	Conn *nats.Conn
+	Js   nats.JetStreamContext
+}
+
+func NewClient(url string) (*Client, error) {
+
+	nc, err := nats.Connect(
+		url,
+		nats.ReconnectWait(2*time.Second),
+		nats.MaxReconnects(-1),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	js, err := nc.JetStream()
+	if err != nil {
+		return nil, err
+	}
+
+	return &Client{
+		Conn: nc,
+		Js:   js,
+	}, nil
+}
+
+func (c *Client) Close() {
+	if c.Conn != nil {
+		c.Conn.Drain()
+		c.Conn.Close()
+	}
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\integration\nats\jetstream.go =====
+package nats
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/nats-io/nats.go"
+)
+
+type JetStreamPublisher struct {
+	js nats.JetStreamContext
+}
+
+func NewJetStreamPublisher(nc *nats.Conn) (*JetStreamPublisher, error) {
+	js, err := nc.JetStream()
+	if err != nil {
+		return nil, fmt.Errorf("create jetstream context failed: %w", err)
+	}
+
+	return &JetStreamPublisher{
+		js: js,
+	}, nil
+}
+
+func (j *JetStreamPublisher) Publish(
+	ctx context.Context,
+	subject string,
+	payload []byte,
+) error {
+
+	_, err := j.js.PublishMsg(&nats.Msg{
+		Subject: subject,
+		Data:    payload,
+	}, nats.Context(ctx), nats.AckWait(5*time.Second))
+
+	if err != nil {
+		return fmt.Errorf("jetstream publish failed: %w", err)
+	}
+
+	return nil
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\integration\nats\stream.go =====
+package nats
+
+import (
+	"github.com/nats-io/nats.go"
+)
+
+func EnsureStream(
+	js nats.JetStreamContext,
+	streamName string,
+	subjects []string,
+) error {
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      streamName,
+		Subjects:  subjects,
+		Storage:   nats.FileStorage,
+		Retention: nats.LimitsPolicy,
+	})
+
+	if err == nats.ErrStreamNameAlreadyInUse {
+		return nil
+	}
+
+	return err
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\integration\postgres\postgres.go =====
+package postgres
+
+import (
+	"database/sql"
+	"fmt"
+	"time"
+
+	_ "github.com/lib/pq"
+)
+
+type Config struct {
+	DSN             string
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+}
+
+func New(cfg Config) (*sql.DB, error) {
+
+	db, err := sql.Open("postgres", cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("postgres open: %w", err)
+	}
+
+	db.SetMaxOpenConns(cfg.MaxOpenConns)
+	db.SetMaxIdleConns(cfg.MaxIdleConns)
+	db.SetConnMaxLifetime(cfg.ConnMaxLifetime)
+
+	if err := db.Ping(); err != nil {
+		return nil, fmt.Errorf("postgres ping: %w", err)
+	}
+
+	return db, nil
+}
+
+func Close(db *sql.DB) {
+	if db != nil {
+		_ = db.Close()
+	}
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\interface\member_port.go =====
+package port
+
+import (
+	"context"
+
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type MemberService interface {
+	GetMember(
+		ctx context.Context,
+		userID string,
+	) (*model.Member, error)
+
+	HandleRewardPoint(
+		ctx context.Context,
+		userID string,
+		totalPoint int64,
+	) error
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\interface\member_producer.go =====
+package port
+
+import (
+	"context"
+
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type MemberProducer interface {
+	PublishRankChanged(
+		ctx context.Context,
+		member *model.Member,
+		oldRank string,
+	) error
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\interface\member_repository.go =====
+package port
+
+import (
+	"context"
+
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type MemberRepository interface {
+	GetByUserID(
+		ctx context.Context,
+		userID string,
+	) (*model.Member, error)
+
+	Create(
+		ctx context.Context,
+		m *model.Member,
+	) error
+
+	Update(
+		ctx context.Context,
+		m *model.Member,
+	) error
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\interface\member_usecase.go =====
+package port
+
+import (
+	"context"
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type MemberUsecase interface {
+	HandleRewardPoint(
+		ctx context.Context,
+		userID string,
+		totalPoint int64,
+	) error
+
+	GetMember(
+		ctx context.Context,
+		userID string,
+	) (*model.Member, error)
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\interface\reward_consumer.go =====
+package port
+
+import (
+	"context"
+
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type RewardConsumer interface {
+	Handle(
+		ctx context.Context,
+		event *model.RewardPointEarned,
+	) error
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\model\member.go =====
+package model
+
+import "time"
+
+type Member struct {
+	UserID        string
+	Rank          string
+	TotalPoint    int64
+	LifetimePoint int64
+	TierUpdatedAt time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+func NewMember(
+	userID string,
+	point int64,
+	rank string,
+) *Member {
+
+	now := time.Now()
+
+	return &Member{
+		UserID:        userID,
+		Rank:          rank,
+		TotalPoint:    point,
+		LifetimePoint: point,
+		TierUpdatedAt: now,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+}
+
+func (m *Member) UpdatePoint(
+	point int64,
+) {
+
+	m.TotalPoint += point
+	m.LifetimePoint += point
+	m.UpdatedAt = time.Now()
+}
+
+func (m *Member) UpdateRank(
+	rank string,
+) {
+
+	m.Rank = rank
+	m.TierUpdatedAt = time.Now()
+	m.UpdatedAt = time.Now()
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\model\member_error.go =====
+package model
+
+import "errors"
+
+var (
+	ErrMemberNotFound = errors.New("member not found")
+)
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\model\member_rank.go =====
+package model
+
+type Rank string
+
+const (
+	RankBronze Rank = "BRONZE"
+
+	RankSilver Rank = "SILVER"
+
+	RankGold Rank = "GOLD"
+
+	RankPlatinum Rank = "PLATINUM"
+)
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\model\reward_model.go =====
+package model
+
+type RewardPointEarned struct {
+	UserID     string
+	Point      int64
+	TotalPoint int64
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\service\member_service.go =====
+package service
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	rank "dift_user_insentive/user-member-service/internal/domain"
+	port "dift_user_insentive/user-member-service/internal/interface"
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type MemberService struct {
+	repo       port.MemberRepository
+	producer   port.MemberProducer
+	rankEngine *rank.RankEngine
+}
+
+func New(
+	repo port.MemberRepository,
+	producer port.MemberProducer,
+) *MemberService {
+
+	return &MemberService{
+		repo:       repo,
+		producer:   producer,
+		rankEngine: rank.NewRankEngine(),
+	}
+}
+
+func (s *MemberService) GetMember(
+	ctx context.Context,
+	userID string,
+) (*model.Member, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	return s.repo.GetByUserID(ctx, userID)
+}
+
+func (s *MemberService) GetLeaderboard(
+	ctx context.Context,
+	limit int,
+) ([]*model.Member, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	return s.repo.GetLeaderboard(ctx, limit)
+}
+
+func (s *MemberService) HandleRewardPoint(
+	ctx context.Context,
+	userID string,
+	point int64,
+) error {
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	member, err := s.repo.GetByUserID(ctx, userID)
+
+	if err != nil {
+
+		if errors.Is(err, model.ErrMemberNotFound) {
+
+			rank := s.rankEngine.CalculateRank(point)
+
+			member = model.NewMember(
+				userID,
+				point,
+				rank,
+			)
+
+			return s.repo.Create(ctx, member)
+		}
+
+		return err
+	}
+
+	oldRank := member.Rank
+
+	member.UpdatePoint(point)
+
+	newRank := s.rankEngine.CalculateRank(
+		member.TotalPoint,
+	)
+
+	if newRank != member.Rank {
+
+		member.UpdateRank(newRank)
+	}
+
+	err = s.repo.Update(ctx, member)
+
+	if err != nil {
+		return err
+	}
+
+	if oldRank != member.Rank {
+
+		err = s.producer.PublishRankChanged(
+			ctx,
+			member,
+			oldRank,
+		)
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\internal\service\tier_engine.go =====
+package service
+
+import (
+	"sort"
+
+	"dift_user_insentive/user-member-service/internal/model"
+)
+
+type RankTier struct {
+	Rank     model.Rank
+	MinPoint int64
+}
+
+type RankEngine struct {
+	tiers []RankTier
+}
+
+func NewRankEngine() *RankEngine {
+
+	tiers := []RankTier{
+		{
+			Rank:     model.RankBronze,
+			MinPoint: 0,
+		},
+		{
+			Rank:     model.RankSilver,
+			MinPoint: 1000,
+		},
+		{
+			Rank:     model.RankGold,
+			MinPoint: 5000,
+		},
+		{
+			Rank:     model.RankPlatinum,
+			MinPoint: 10000,
+		},
+	}
+
+	sort.Slice(tiers, func(i, j int) bool {
+		return tiers[i].MinPoint < tiers[j].MinPoint
+	})
+
+	return &RankEngine{
+		tiers: tiers,
+	}
+}
+
+func (r *RankEngine) CalculateRank(
+	point int64,
+) model.Rank {
+
+	current := model.RankBronze
+
+	for _, tier := range r.tiers {
+
+		if point >= tier.MinPoint {
+			current = tier.Rank
+		}
+	}
+
+	return current
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\proto\member_consumrer.proto =====
+syntax = "proto3";
+
+package member;
+
+option go_package = "dift_user_insentive/user-member-service/proto/pb/member";
+
+message RewardPointEarned {
+
+  string user_id = 1;
+
+  int64 point = 2;
+
+  int64 total_point = 3;
+}
+
+===== C:\Users\AdminWC\dift_app_long\dift_backend\dift_user-insentive\user-member-service\proto\member_producer.proto =====
+syntax = "proto3";
+
+package member;
+
+option go_package = "dift_user_insentive/user-member-service/proto/pb/member";
+
+message MemberRankChanged {
+
+  string user_id = 1;
+
+  string old_rank = 2;
+
+  string new_rank = 3;
+
+  int64 total_point = 4;
+}
+
